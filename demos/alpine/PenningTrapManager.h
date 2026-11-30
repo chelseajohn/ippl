@@ -65,7 +65,7 @@ public:
 
         nrMax_m    = 2048;  // Max grid size in our studies
         dxFinest_m = length_m[0] / nrMax_m;
-        this->dt_m = 0.5 * dxFinest_m;  // size of timestep
+        this->dt_m = 0.05; //  * dxFinest_m;  // size of timestep
 
         this->it_m   = 0;
         this->time_m = 0.0;
@@ -405,7 +405,7 @@ public:
             csvout.setf(std::ios::scientific, std::ios::floatfield);
 
             if (std::fabs(this->time_m) < 1e-14) {
-                csvout << "time, Potential energy, Kinetic energy, Total energy, Rho_norm2";
+                csvout << "time, Potential_energy, Kinetic_energy, Total_energy, Rho_norm2";
                 for (unsigned d = 0; d < Dim; d++) {
                     csvout << ", E" << static_cast<char>((Dim <= 3 ? 'x' : '1') + d) << "_norm2";
                 }

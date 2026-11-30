@@ -4,13 +4,16 @@
 // Mirrors alpine/PenningTrapManager.h but routes the field solve through
 // ippl::nbody::NBodySolver instead of FFT-PIC.
 //
-// Physics:
-//   - Particles confined in a Penning trap: electrostatic self-field (BH)
-//     + constant axial magnetic field B = B0 * z-hat
-//   - Leapfrog with Boris rotation for the magnetic kick
-//   - Open boundary conditions (particles stay inside the trap)
+// Physics (q/m = -1, as in Alpine):
+//   dv/dt = -(E_self + E_ext + v x B),  B = B0 * z-hat
+//   E_self : BH solve (open boundaries)
+//   E_ext  : Penning quadrupole, same form as Alpine LeapFrogStep:
+//            (-kxy x, -kxy y, +kz z) about the trap centre,
+//            kxy = V0 / (2 Lz^2), kz = V0 / Lz^2, V0 = 30 Lz, Lz = box length
 //
-// Step ordering: kickBorisHalf - drift - BH solve - kickBorisHalf
+// Step ordering: borisHalf - drift - BH solve - borisHalf
+//   borisHalf advances v by dt/2 (E-kick dt/4, B-rotation over dt/2,
+//   E-kick dt/4), so one full step advances v by dt.
 
 #ifndef IPPL_BH_PENNING_TRAP_BH_MANAGER_HPP
 #define IPPL_BH_PENNING_TRAP_BH_MANAGER_HPP
@@ -33,16 +36,33 @@
 
 namespace ippl::nbody {
 
+// Energies for the CSV (defined in PenningTrapBHManager.cu/.cpp), global (MPI-reduced):
+//   potential : electrostatic self-energy U = 0.5 ∫|E|² dV (open space), via the
+//               Coulomb virial  U = Σ_i q_i (r_i - r_q)·E_i,  r_q = charge centroid
+//   kinetic   : 0.5 Σ_i |v_i|²   (unit mass per particle, as in Alpine)
+struct PenningEnergy {
+    double potential;
+    double kinetic;
+};
+
+template <class P>
+PenningEnergy reducePenningEnergy(NBodyParticleContainer<P, 3>& pc);
+
 // Forward declaration of reduceExSumSq (defined in LandauDampingBHManager.cu/.cpp)
 template <class P>
 typename P::Tc reduceExSumSq(NBodyParticleContainer<P, 3>& pc);
 
-// Forward declaration of applyBorisKick (defined in PenningTrapBHManager.cu/.cpp)
+// Forward declaration of applyBorisKick (defined in PenningTrapBHManager.cu/.cpp).
+// Advances the owned particles' velocities by one Boris sub-step of length h
+// with E = E_self + E_ext.
 template <class P>
 void applyBorisKick(NBodyParticleContainer<P, 3>& pc,
-                    typename P::Tc dt_half,
+                    typename P::Tc h,
                     typename P::Tc B0,
-                    typename P::Tc qm);
+                    typename P::Tc qm,
+                    typename P::Tc center,
+                    typename P::Tc kxy,
+                    typename P::Tc kz);
 
 // Device-parallel Penning trap IC sampler.
 // Anisotropic Gaussian in position (sigma_x, sigma_y, sigma_z),
@@ -127,7 +147,7 @@ public:
 
     explicit PenningTrapBHManager(Config cfg)
         : Base(cfg.N, cfg.Nt,
-               /*dt=*/Tc(0.5) * (cfg.rmax / Tc(2048)))  // dt = 0.5 * dx_finest
+               /*dt=*/Tc(0.05)) // * (cfg.rmax / Tc(2048)))  // dt = 0.5 * dx_finest
         , cfg_m(cfg)
         , L_m(cfg.rmax) {}
 
@@ -203,8 +223,7 @@ protected:
     }
 
     void advanceImpl() override {
-        // Boris leapfrog: half E-kick + B-rotation, drift, BH solve,
-        // half E-kick + B-rotation
+        // Boris leapfrog: half-step Boris, drift, BH solve, half-step Boris
         borisKickHalf();
         this->drift();
         this->solve();
@@ -212,26 +231,40 @@ protected:
     }
 
     void dumpImpl() override {
-        // Particle-sampled MC estimator of field energy (same as LandauDampingBH)
+        // Collective reductions: every rank must call them before the rank-0 guard.
+        const PenningEnergy e = reducePenningEnergy<P>(this->pc());
+
+        // Particle-sampled MC estimator of ∫ Ex² dV (same as LandauDampingBH).
+        // Only meaningful for near-uniform densities; kept for continuity.
         const Tc sumSq       = reduceExSumSq<P>(this->pc());
         const Tc fieldEnergy = (volume_m() / static_cast<Tc>(this->N())) * sumSq;
 
         if (this->rank() != 0) { return; }
         std::ofstream row(csvPath_m, std::ios::app);
-        row.precision(16);
+        row.precision(10);
         row.setf(std::ios::scientific, std::ios::floatfield);
-        row << this->time() << " " << fieldEnergy << "\n";
+        row << this->time()            << " "
+            << e.potential             << " "
+            << e.kinetic               << " "
+            << e.potential + e.kinetic << " "
+            << fieldEnergy             << "\n";
     }
 
 private:
     void borisKickHalf() {
         static IpplTimings::TimerRef t = IpplTimings::getTimer("borisKick");
         ScopedIpplTimer scope(t);
-        // q/m = -1 for electrons in plasma units
+        // Half step: h = dt/2. q/m = -1 for electrons in plasma units.
+        // External trap field with Alpine's form, scaled to this box.
+        const Tc length = Tc(2) * L_m;
+        const Tc V0     = Tc(30) * length;
         applyBorisKick<P>(this->pc(),
-                          static_cast<Tc>(this->dt()) * Tc(0.5),
+                          Tc(0.5) * static_cast<Tc>(this->dt()),
                           cfg_m.B0,
-                          /*qm=*/Tc(-1));
+                          /*qm=*/Tc(-1),
+                          /*center=*/Tc(0),
+                          /*kxy=*/V0 / (Tc(2) * length * length),
+                          /*kz=*/V0 / (length * length));
     }
 
     void openCsvHeader() {
@@ -240,7 +273,9 @@ private:
         csvPath_m = oss.str();
         if (this->rank() != 0) { return; }
         std::ofstream header(csvPath_m, std::ios::out);
-        header << "time Ex_field_energy\n";
+        // Same column names/format as Alpine's ParticleField CSV where they exist
+        // (comma-separated header, space-separated rows).
+        header << "time, Potential_energy, Kinetic_energy, Total_energy, Ex_field_energy\n";
     }
 
     Tc volume_m() const { return Tc(8) * L_m * L_m * L_m; }
