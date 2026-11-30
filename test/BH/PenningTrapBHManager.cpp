@@ -6,8 +6,6 @@
 
 #include <mpi.h>
 
-#include <cmath>
-
 namespace ippl::nbody {
 
 template <class P>
@@ -71,27 +69,26 @@ void applyBorisKick(NBodyParticleContainer<P, 3>& pc,
 }
 
 namespace {
-// Array reduction (doubles) over owned particles:
-//   0: Σ m |v|²   1: Σ q phi_ext   2-4: Σ m v      (m = -q for q/m = -1)
-template <class Tc, class Tm>
-struct PenningDiagFunctor {
+// Array reduction (doubles), 10 sums over owned particles:
+//   0: Σ q r·E      1-3: Σ q E      4-6: Σ q r      7: Σ q      8: Σ |v|²   9: unused
+template <class Tc, class Ta, class Tm>
+struct PenningEnergyFunctor {
     using value_type = double[];
-    static constexpr unsigned value_count = 5;
+    static constexpr unsigned value_count = 10;
 
     const Tc *Rx, *Ry, *Rz, *px, *py, *pz;
+    const Ta *Ex, *Ey, *Ez;
     const Tm *q;
-    double center, halfKxy, halfKz;
 
     KOKKOS_INLINE_FUNCTION void operator()(const long i, value_type a) const {
         const double qi = q[i];
-        const double m  = -qi;
-        const double vx = px[i], vy = py[i], vz = pz[i];
-        const double dx = Rx[i] - center, dy = Ry[i] - center, dz = Rz[i] - center;
-        a[0] += m * (vx * vx + vy * vy + vz * vz);
-        a[1] += qi * (halfKxy * (dx * dx + dy * dy) - halfKz * dz * dz);
-        a[2] += m * vx;
-        a[3] += m * vy;
-        a[4] += m * vz;
+        const double x = Rx[i], y = Ry[i], z = Rz[i];
+        const double ex = Ex[i], ey = Ey[i], ez = Ez[i];
+        a[0] += qi * (x * ex + y * ey + z * ez);
+        a[1] += qi * ex;  a[2] += qi * ey;  a[3] += qi * ez;
+        a[4] += qi * x;   a[5] += qi * y;   a[6] += qi * z;
+        a[7] += qi;
+        a[8] += double(px[i]) * px[i] + double(py[i]) * py[i] + double(pz[i]) * pz[i];
     }
     KOKKOS_INLINE_FUNCTION void join(value_type d, const value_type s) const {
         for (unsigned k = 0; k < value_count; ++k) { d[k] += s[k]; }
@@ -102,43 +99,47 @@ struct PenningDiagFunctor {
 };
 }  // namespace
 
-// Kinetic energy, energy in the external quadrupole and momentum of the owned
-// particles, MPI-reduced. phi_ext = kxy/2 [(x-c)² + (y-c)²] - kz/2 (z-c)² is the
-// potential of the external field (-kxy x, -kxy y, +kz z) used in applyBorisKick.
+// Electrostatic energy via the Coulomb virial. For pairwise 1/r forces
+//   Σ_i r_i·F_i = Σ_{i<j} q_i q_j / (4π r_ij) = U,
+// independent of the origin when Σ F_i = 0. Evaluated about the charge
+// centroid r_q to suppress the small net force left by the BH multipole
+// approximation:  U = Σ q r·E - r_q · Σ q E.
+// U equals 0.5 ∫|E|² dV in open space (the quantity Alpine's Potential_energy
+// approximates on its grid). Softening (h) makes it approximate at O(h²/r²).
 template <class P>
-PenningEnergy reducePenningEnergy(NBodyParticleContainer<P, 3>& pc,
-                                  typename P::Tc center,
-                                  typename P::Tc kxy,
-                                  typename P::Tc kz) {
+PenningEnergy reducePenningEnergy(NBodyParticleContainer<P, 3>& pc) {
     using Tc = typename P::Tc;
+    using Ta = typename P::Ta;
     using Tm = typename P::Tm;
 
     const long start = static_cast<long>(pc.startIndex());
     const long end   = static_cast<long>(pc.endIndex());
 
-    double local[5] = {0, 0, 0, 0, 0};
+    double local[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (end > start) {
-        PenningDiagFunctor<Tc, Tm> f{
+        PenningEnergyFunctor<Tc, Ta, Tm> f{
             getRaw<"Rx">(pc), getRaw<"Ry">(pc), getRaw<"Rz">(pc),
             getRaw<"Px">(pc), getRaw<"Py">(pc), getRaw<"Pz">(pc),
-            getRaw<"charge">(pc),
-            static_cast<double>(center), 0.5 * static_cast<double>(kxy),
-            0.5 * static_cast<double>(kz)};
-        Kokkos::parallel_reduce("penningDiagnostics", Kokkos::RangePolicy<>(start, end), f,
-                                local);
+            getRaw<"Ex">(pc), getRaw<"Ey">(pc), getRaw<"Ez">(pc),
+            getRaw<"charge">(pc)};
+        Kokkos::parallel_reduce("penningEnergy", Kokkos::RangePolicy<>(start, end), f, local);
         Kokkos::fence();
     }
-    double g[5];
-    MPI_Allreduce(local, g, 5, MPI_DOUBLE, MPI_SUM, pc.comm());
+    double g[10];
+    MPI_Allreduce(local, g, 10, MPI_DOUBLE, MPI_SUM, pc.comm());
 
-    return PenningEnergy{0.5 * g[0], g[1], std::sqrt(g[2] * g[2] + g[3] * g[3] + g[4] * g[4])};
+    const double Q = g[7];
+    double U = g[0];
+    if (Q != 0.0) {
+        for (int d = 0; d < 3; ++d) { U -= (g[4 + d] / Q) * g[1 + d]; }
+    }
+    return PenningEnergy{U, 0.5 * g[8]};
 }
 
 #define INSTANTIATE_BORIS(POLICY, T)                                        \
     template void applyBorisKick<POLICY>(NBodyParticleContainer<POLICY, 3>&, \
                                          T, T, T, T, T, T);                    \
-    template PenningEnergy reducePenningEnergy<POLICY>(NBodyParticleContainer<POLICY, 3>&, \
-                                                       T, T, T);
+    template PenningEnergy reducePenningEnergy<POLICY>(NBodyParticleContainer<POLICY, 3>&);
 
 INSTANTIATE_BORIS(DoublePrecision, double)
 INSTANTIATE_BORIS(MixedPrecision,  double)
