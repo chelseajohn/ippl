@@ -209,6 +209,14 @@ function(set_heffte_options)
 endfunction()
 
 # ------------------------------------------------------------------------------
+# openPMD (external install; point CMake at it with openPMD_DIR or CMAKE_PREFIX_PATH)
+# ------------------------------------------------------------------------------
+if(IPPL_ENABLE_OPENPMD)
+  find_package(openPMD REQUIRED)
+  message(STATUS "✅ openPMD ${openPMD_VERSION} found at ${openPMD_DIR}")
+endif()
+
+# ------------------------------------------------------------------------------
 # cmake-format: off
 # Kokkos:
 # Use an installed kokkos of version Kokkos_VERSION (or better) if available, except 
