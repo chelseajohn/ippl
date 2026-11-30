@@ -135,6 +135,7 @@ endif()
 
 if(IPPL_ENABLE_OPENPMD)
     target_link_libraries(ippl PUBLIC openPMD::openPMD)
+    target_compile_definitions(ippl PUBLIC IPPL_ENABLE_OPENPMD)
 endif()
 
 # this alias should be created after all target properties have been set

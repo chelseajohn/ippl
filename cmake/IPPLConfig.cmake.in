@@ -44,6 +44,10 @@ if(@IPPL_ENABLE_FFT@ AND "@Heffte_FOUND@" AND NOT TARGET Heffte::Heffte)
   find_dependency(Heffte CONFIG HINTS "${_ipplPrefix}" "@Heffte_DIR@")
 endif()
 
+if(@IPPL_ENABLE_OPENPMD@)
+  find_dependency(openPMD)
+endif()
+
 if(@IPPL_ENABLE_CATALYST@)
   if("@IPPL_CATALYST_USE_MPI@" AND NOT CMAKE_C_COMPILER_LOADED)
     set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)
