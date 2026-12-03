@@ -224,9 +224,10 @@ int main(int argc, char* argv[]) {
         // sd[0] = 0.15*length[0];
         // sd[1] = 0.05*length[1];
         // sd[2] = 0.20*length[2];
-        sd[0] = 0.10 * 20.0;  // length[0];
-        sd[1] = 0.05 * 20.0;  // length[1];
-        sd[2] = 0.15 * 20.0;  // length[2];
+        // bunch widths of the NEOPIC Penning case (operator_learning, pic_eval)
+        sd[0] = 3.0;  // 0.10 * 20.0;  // length[0];
+        sd[1] = 1.0;  // 0.05 * 20.0;  // length[1];
+        sd[2] = 4.0;  // 0.15 * 20.0;  // length[2];
 
         Vector_t hr     = {dx, dy, dz};
         Vector_t hrOrig = useUpsampledInputs ? Vector_t{2.0 * hr} : hr;
@@ -246,6 +247,9 @@ int main(int argc, char* argv[]) {
 
         double Q    = -1562.5;
         double Bext = 5.0;
+        // Trap voltage of the external quadrupole field, used in the kicks and in the
+        // external-energy diagnostic of dumpPenningTrap()
+        const double V0 = 30 * rmax[2];
         // P = std::make_unique<bunch_type>(PL,hr,rmin,rmax,decomp,Q,Total_particles);
         P        = std::make_unique<bunch_type>(PL, hr, rmin, rmax, isParallel, Q,
                                                 Total_particles, 
@@ -331,7 +335,7 @@ int main(int argc, char* argv[]) {
         P->dumpOpenPMD(0);      
 
         IpplTimings::startTimer(dumpDataTimer);
-        // P->dumpEnergy();
+        P->dumpPenningTrap(V0);
         IpplTimings::stopTimer(dumpDataTimer);
 
         double alpha = -0.5 * dt;
@@ -351,7 +355,6 @@ int main(int argc, char* argv[]) {
             auto Rview = P->R.getView();
             auto Pview = P->P.getView();
             auto Eview = P->E.getView();
-            double V0  = 30 * rmax[2];
             Kokkos::parallel_for(
                 "Kick1", P->getLocalNum(), KOKKOS_LAMBDA(const size_t j) {
                     double Eext_x =
@@ -364,9 +367,14 @@ int main(int argc, char* argv[]) {
                     Eext_y += Eview(j)[1];
                     Eext_z += Eview(j)[2];
 
-                    Pview(j)[0] += alpha * (Eext_x + Pview(j)[1] * Bext);
-                    Pview(j)[1] += alpha * (Eext_y - Pview(j)[0] * Bext);
-                    Pview(j)[2] += alpha * Eext_z;
+                    // use the old momentum for all components (no in-place dependency)
+                    const double pxOld = Pview(j)[0];
+                    const double pyOld = Pview(j)[1];
+                    const double pzOld = Pview(j)[2];
+
+                    Pview(j)[0] = pxOld + alpha * (Eext_x + pyOld * Bext);
+                    Pview(j)[1] = pyOld + alpha * (Eext_y - pxOld * Bext);
+                    Pview(j)[2] = pzOld + alpha * Eext_z;
                 });
             IpplTimings::stopTimer(PTimer);
 
@@ -404,22 +412,23 @@ int main(int argc, char* argv[]) {
                     Eext_y += E2view(j)[1];
                     Eext_z += E2view(j)[2];
 
+                    // use the old momentum for all components (no in-place dependency)
+                    const double pxOld = P2view(j)[0];
+                    const double pyOld = P2view(j)[1];
+                    const double pzOld = P2view(j)[2];
+
                     P2view(j)[0] =
-                        DrInv
-                        * (P2view(j)[0]
-                           + alpha * (Eext_x + P2view(j)[1] * Bext + alpha * Bext * Eext_y));
+                        DrInv * (pxOld + alpha * (Eext_x + pyOld * Bext + alpha * Bext * Eext_y));
                     P2view(j)[1] =
-                        DrInv
-                        * (P2view(j)[1]
-                           + alpha * (Eext_y - P2view(j)[0] * Bext - alpha * Bext * Eext_x));
-                    P2view(j)[2] += alpha * Eext_z;
+                        DrInv * (pyOld + alpha * (Eext_y - pxOld * Bext - alpha * Bext * Eext_x));
+                    P2view(j)[2] = pzOld + alpha * Eext_z;
                 });
             IpplTimings::stopTimer(PTimer);
 
             P->time_m += dt;
             P->dumpOpenPMD(it + 1);  
             IpplTimings::startTimer(dumpDataTimer);
-            // P->dumpEnergy();
+            P->dumpPenningTrap(V0);
             IpplTimings::stopTimer(dumpDataTimer);
             msg << "Finished time step: " << it + 1 << " time: " << P->time_m << endl;
         }
@@ -428,7 +437,7 @@ int main(int argc, char* argv[]) {
 
         IpplTimings::stopTimer(mainTimer);
         IpplTimings::print();
-        IpplTimings::print(std::string("timing.dat"));
+        IpplTimings::print(std::string(TestName) + "_timing.dat");
         P->closeOpenPMD();
 
         std::string res_file  = useUpsampledInputs ? "PenningTrapPIF" : "PenningTrapPIFPruned";

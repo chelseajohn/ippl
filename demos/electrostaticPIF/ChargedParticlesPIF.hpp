@@ -22,6 +22,8 @@
 #include <Kokkos_MathematicalFunctions.hpp>
 
 #include <openPMD/openPMD.hpp>
+#include <cmath>
+#include <filesystem>
 #include <sstream>
 
 // dimension of our positions
@@ -339,7 +341,7 @@ public:
             csvout.setf(std::ios::scientific, std::ios::floatfield);
 
             if (time_m == 0.0) {
-                csvout << "time, Ex_field_energy, Ex_max_norm" << endl;
+                csvout << "time Ex_field_energy Ex_max_norm" << endl;
             }
 
             csvout << time_m << " " << fieldEnergy << " " << ExAmp << endl;
@@ -422,12 +424,190 @@ public:
             csvout.setf(std::ios::scientific, std::ios::floatfield);
 
             if (time_m == 0.0) {
-                csvout << "time, Ez_field_energy, Ez_max_norm" << endl;
+                csvout << "time Ez_field_energy Ez_max_norm" << endl;
             }
 
             csvout << time_m << " " << globalfieldEnergy << " " << globalEzAmp << endl;
         }
 
+        ippl::Comm->barrier();
+    }
+
+    /*!
+     * Writes data/FieldPenning_<nranks>.csv with the same columns as Alpine's
+     * PenningTrapManager::dumpData():
+     *   time Potential_energy Kinetic_energy External_energy Total_energy
+     *   Rho_norm2 Ex_norm2 Ey_norm2 Ez_norm2
+     *   Ex_field_energy Ey_field_energy Ez_field_energy Momentum
+     *
+     * rho_m holds the Fourier coefficients rho_k (shape function applied) of
+     * rho(x) = sum_k rho_k e^{ikx}, and the field is E_k = -i k rho_k / |k|^2.
+     * By Parseval, the sum over the Ngrid = prod(N) points of the equivalent
+     * real-space grid is sum_grid |f|^2 = Ngrid * sum_k |f_k|^2, so
+     *   Rho_norm2         = sqrt(Ngrid * sum_k |rho_k|^2)
+     *   Ed_norm2          = sqrt(Ngrid * sum_k |E_{d,k}|^2)   (as Alpine's grid norms)
+     *   Ed_field_energy   = int E_d^2 dV = V * sum_k |E_{d,k}|^2
+     *   Potential_energy  = 0.5 * (Ex_field_energy + Ey_field_energy + Ez_field_energy)
+     *   Kinetic_energy    = 0.5 * sum_p m_p |v_p|^2,  m_p = q_p / (q/m) = -q_p (as dumpEnergy())
+     *   External_energy   = sum_p q_p phi_ext(x_p), the energy in the trap field:
+     *                       phi_ext = V0/(4 Lz^2)[(x-xc)^2 + (y-yc)^2] - V0/(2 Lz^2)(z-zc)^2,
+     *                       -grad(phi_ext) being the external field used in the kicks
+     *   Total_energy      = Potential + Kinetic + External (the conserved energy)
+     *   Momentum          = |sum_p m_p v_p| (not conserved in the trap)
+     * These are the Penning-trap diagnostics of the NEOPIC evaluation code
+     * (operator_learning, scripts/pic_eval/pic_plotter.py).
+     * In the upsampled NUFFT pipeline rho_m has 2x the modes per dimension, so the
+     * norms correspond to a 2x finer grid; the energies do not depend on it.
+     *
+     * @param V0 Trap voltage used for the external field in the time step (30 * Lz).
+     */
+    void dumpPenningTrap(double V0) {
+        auto rhoview       = rho_m.getView();
+        const int nghost   = rho_m.getNghost();
+        using mdrange_type = Kokkos::MDRangePolicy<Kokkos::Rank<Dim>, ExecSpace_t>;
+
+        const FieldLayout_t& layout   = rho_m.getLayout();
+        const Mesh_t& mesh            = rho_m.get_mesh();
+        const Vector<double, Dim>& dx = mesh.getMeshSpacing();
+        const auto& domain            = layout.getDomain();
+        const auto& lDom              = layout.getLocalNDIndex();
+        Vector<double, Dim> Len;
+        Vector<int, Dim> N;
+        double nGrid = 1.0;
+        for (unsigned d = 0; d < Dim; ++d) {
+            N[d]   = domain[d].length();
+            Len[d] = dx[d] * N[d];
+            nGrid *= N[d];
+        }
+
+        constexpr double pi = Kokkos::numbers::pi_v<double>;
+        double rhoSq = 0.0, exSq = 0.0, eySq = 0.0, ezSq = 0.0;
+        Kokkos::parallel_reduce(
+            "PenningTrap field norms",
+            mdrange_type({nghost, nghost, nghost},
+                         {rhoview.extent(0) - nghost, rhoview.extent(1) - nghost,
+                          rhoview.extent(2) - nghost}),
+            KOKKOS_LAMBDA(const int i, const int j, const int k, double& rhoL, double& exL,
+                          double& eyL, double& ezL) {
+                Vector<int, 3> iVec = {i, j, k};
+                Vector<double, 3> kVec;
+                double kSq = 0.0;
+                for (unsigned d = 0; d < Dim; ++d) {
+                    iVec[d]    = iVec[d] - nghost + lDom[d].first();
+                    bool shift = (iVec[d] > (N[d] / 2));
+                    kVec[d]    = 2 * pi / Len[d] * (iVec[d] - shift * N[d]);
+                    kSq += kVec[d] * kVec[d];
+                }
+                const Kokkos::complex<double> rho = rhoview(i, j, k);
+                const double rhoAbsSq             = rho.real() * rho.real() + rho.imag() * rho.imag();
+                rhoL += rhoAbsSq;
+
+                // |E_{d,k}|^2 = k_d^2 |rho_k|^2 / |k|^4, zero for the k = 0 mode
+                const bool isNotZero = (kSq != 0.0);
+                const double factor =
+                    isNotZero * (rhoAbsSq / (kSq * kSq + ((!isNotZero) * 1.0)));
+                exL += kVec[0] * kVec[0] * factor;
+                eyL += kVec[1] * kVec[1] * factor;
+                ezL += kVec[2] * kVec[2] * factor;
+            },
+            Kokkos::Sum<double>(rhoSq), Kokkos::Sum<double>(exSq), Kokkos::Sum<double>(eySq),
+            Kokkos::Sum<double>(ezSq));
+
+        double localSums[4] = {rhoSq, exSq, eySq, ezSq};
+        double globalSums[4];
+        MPI_Reduce(localSums, globalSums, 4, MPI_DOUBLE, MPI_SUM, 0,
+                   ippl::Comm->getCommunicator());
+
+        // Same definition as dumpEnergy(): with q/m = -1 the particle mass is -q.
+        auto Pview       = P.getView();
+        auto qView       = q.getView();
+        double kinEnergy = 0.0;
+        Kokkos::parallel_reduce(
+            "Particle Kinetic Energy", this->getLocalNum(),
+            KOKKOS_LAMBDA(const int i, double& valL) {
+                valL += -qView(i) * dot(Pview(i), Pview(i)).apply();
+            },
+            Kokkos::Sum<double>(kinEnergy));
+        kinEnergy *= 0.5;
+        double gkinEnergy = 0.0;
+        MPI_Reduce(&kinEnergy, &gkinEnergy, 1, MPI_DOUBLE, MPI_SUM, 0,
+                   ippl::Comm->getCommunicator());
+
+        // External potential energy and total momentum (NEOPIC metrics)
+        auto Rview        = this->R.getView();
+        const double lz   = rmax_m[2] - rmin_m[2];
+        const double cPhi = V0 / (4.0 * lz * lz);
+        Vector_t center;
+        for (unsigned d = 0; d < Dim; ++d) {
+            center[d] = 0.5 * (rmin_m[d] + rmax_m[d]);
+        }
+        double extEnergy = 0.0, momX = 0.0, momY = 0.0, momZ = 0.0;
+        Kokkos::parallel_reduce(
+            "PenningTrap external energy and momentum", this->getLocalNum(),
+            KOKKOS_LAMBDA(const int i, double& extL, double& mxL, double& myL, double& mzL) {
+                const double dxp = Rview(i)[0] - center[0];
+                const double dyp = Rview(i)[1] - center[1];
+                const double dzp = Rview(i)[2] - center[2];
+                extL += qView(i) * cPhi * (dxp * dxp + dyp * dyp - 2.0 * dzp * dzp);
+                mxL += -qView(i) * Pview(i)[0];
+                myL += -qView(i) * Pview(i)[1];
+                mzL += -qView(i) * Pview(i)[2];
+            },
+            Kokkos::Sum<double>(extEnergy), Kokkos::Sum<double>(momX), Kokkos::Sum<double>(momY),
+            Kokkos::Sum<double>(momZ));
+        double localPart[4] = {extEnergy, momX, momY, momZ};
+        double globalPart[4];
+        MPI_Reduce(localPart, globalPart, 4, MPI_DOUBLE, MPI_SUM, 0,
+                   ippl::Comm->getCommunicator());
+
+        if (ippl::Comm->rank() == 0) {
+            const double volume = Len[0] * Len[1] * Len[2];
+            const double rhoNorm = std::sqrt(nGrid * globalSums[0]);
+            rhoNorm_m            = rhoNorm;
+            Vector_t fieldEnergy;
+            double potEnergy = 0.0;
+            for (unsigned d = 0; d < Dim; d++) {
+                fieldEnergy[d] = volume * globalSums[1 + d];
+                potEnergy += 0.5 * fieldEnergy[d];
+            }
+            const double extE     = globalPart[0];
+            const double momentum = std::sqrt(globalPart[1] * globalPart[1]
+                                              + globalPart[2] * globalPart[2]
+                                              + globalPart[3] * globalPart[3]);
+
+            std::filesystem::create_directory("data");
+            std::stringstream fname;
+            fname << "data/FieldPenning_";
+            fname << ippl::Comm->size();
+            fname << ".csv";
+
+            Inform csvout(NULL, fname.str().c_str(), Inform::APPEND);
+            csvout.precision(16);
+            csvout.setf(std::ios::scientific, std::ios::floatfield);
+
+            if (std::fabs(time_m) < 1e-14) {
+                csvout << "time Potential_energy Kinetic_energy External_energy Total_energy "
+                          "Rho_norm2";
+                for (unsigned d = 0; d < Dim; d++) {
+                    csvout << " E" << static_cast<char>('x' + d) << "_norm2";
+                }
+                for (unsigned d = 0; d < Dim; d++) {
+                    csvout << " E" << static_cast<char>('x' + d) << "_field_energy";
+                }
+                csvout << " Momentum" << endl;
+            }
+
+            csvout << time_m << " " << potEnergy << " " << gkinEnergy << " " << extE << " "
+                   << potEnergy + gkinEnergy + extE << " " << rhoNorm;
+            for (unsigned d = 0; d < Dim; d++) {
+                csvout << " " << std::sqrt(nGrid * globalSums[1 + d]);
+            }
+            for (unsigned d = 0; d < Dim; d++) {
+                csvout << " " << fieldEnergy[d];
+            }
+            csvout << " " << momentum << endl;
+            csvout.flush();
+        }
         ippl::Comm->barrier();
     }
 
@@ -544,8 +724,7 @@ public:
             if (time_m == 0.0) {
                 //csvout << "time, Potential energy, Kinetic energy, Total energy Total charge Total "
                 //          "Momentum"
-                csvout << "time, Potential energy, Kinetic energy, Total energy Total "
-                          "Momentum"
+                csvout << "time Potential_energy Kinetic_energy Total_energy Total_momentum"
                        << endl;
             }
 

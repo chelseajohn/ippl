@@ -96,7 +96,7 @@ int main(int argc, char* argv[]) {
 
             IpplTimings::stopTimer(mainTimer);
             IpplTimings::print();
-            IpplTimings::print(std::string("timing.dat"));
+            IpplTimings::print(std::string(TestName) + "_timing.dat");
         } catch (const IpplException& ex) {
             Inform err(TestName);
             err << "IPPL exception: " << ex.what() << endl;
