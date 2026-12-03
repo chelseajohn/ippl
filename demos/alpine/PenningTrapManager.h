@@ -65,7 +65,9 @@ public:
         this->decomp_m.fill(true);
 
         this->rmin_m = 0;
-        this->rmax_m = 20;
+        // Box and bunch match the NEOPIC Penning case (operator_learning, pic_eval):
+        // L = 25, sigma = (3, 1, 4)
+        this->rmax_m = 25;
 
         length_m   = this->rmax_m - this->rmin_m;
         this->hr_m = length_m / this->nr_m;
@@ -169,9 +171,10 @@ public:
         for (unsigned d = 0; d < Dim; d++) {
             mu[d] = 0.5 * length_m[d] + this->origin_m[d];
         }
-        sd[0] = 0.15 * length_m[0];
-        sd[1] = 0.05 * length_m[1];
-        sd[2] = 0.20 * length_m[2];
+        // fixed bunch widths (= 0.15, 0.05, 0.20 of the former 20-long box)
+        sd[0] = 3.0;
+        sd[1] = 1.0;
+        sd[2] = 4.0;
 
         using DistR_t = ippl::random::NormalDistribution<double, Dim>;
         double parR[2 * Dim];
@@ -302,9 +305,13 @@ public:
                 Eext_y += Eview(j)[1];
                 Eext_z += Eview(j)[2];
 
-                Pview(j)[0] += alpha * (Eext_x + Pview(j)[1] * Bext);
-                Pview(j)[1] += alpha * (Eext_y - Pview(j)[0] * Bext);
-                Pview(j)[2] += alpha * Eext_z;
+                double Pxview_old = Pview(j)[0];
+                double Pyview_old = Pview(j)[1];
+                double Pzview_old = Pview(j)[2];
+
+                Pview(j)[0] = Pxview_old + alpha * (Eext_x + Pyview_old * Bext);
+                Pview(j)[1] = Pyview_old + alpha * (Eext_y - Pxview_old * Bext);
+                Pview(j)[2] = Pzview_old + alpha * Eext_z;
             });
         Kokkos::fence();
         ippl::Comm->barrier();
@@ -373,13 +380,17 @@ public:
                 Eext_y += E2view(j)[1];
                 Eext_z += E2view(j)[2];
 
+                double Pxview_old = P2view(j)[0];
+                double Pyview_old = P2view(j)[1];
+                double Pzview_old = P2view(j)[2];
+
                 P2view(j)[0] = DrInv
-                               * (P2view(j)[0]
-                                  + alpha * (Eext_x + P2view(j)[1] * Bext + alpha * Bext * Eext_y));
+                               * (Pxview_old
+                                  + alpha * (Eext_x + Pyview_old * Bext + alpha * Bext * Eext_y));
                 P2view(j)[1] = DrInv
-                               * (P2view(j)[1]
-                                  + alpha * (Eext_y - P2view(j)[0] * Bext - alpha * Bext * Eext_x));
-                P2view(j)[2] += alpha * Eext_z;
+                               * (Pyview_old
+                                  + alpha * (Eext_y - Pxview_old * Bext - alpha * Bext * Eext_x));
+                P2view(j)[2] = Pzview_old + alpha * Eext_z;
             });
         Kokkos::fence();
         ippl::Comm->barrier();
@@ -394,27 +405,25 @@ public:
         IpplTimings::stopTimer(dumpDataTimer);
     }
 
+    /*!
+     * Writes data/FieldPenning_<nranks>_manager.csv, one row per dump:
+     *   time Potential_energy Kinetic_energy External_energy Total_energy
+     *   Rho_norm2 Ex_norm2 Ey_norm2 Ez_norm2
+     *   Ex_field_energy Ey_field_energy Ez_field_energy Momentum
+     *
+     *   Ed_norm2          = sqrt(sum_grid E_d^2)
+     *   Ed_field_energy   = int E_d^2 dV = hr^3 * sum_grid E_d^2
+     *   Potential_energy  = 0.5 * (Ex_field_energy + Ey_field_energy + Ez_field_energy)
+     *   Kinetic_energy    = 0.5 * sum_p m_p |v_p|^2,  m_p = q_p / (q/m) = -q_p
+     *   External_energy   = sum_p q_p phi_ext(x_p), the energy in the trap field:
+     *                       phi_ext = V0/(4 Lz^2)[(x-xc)^2 + (y-yc)^2] - V0/(2 Lz^2)(z-zc)^2,
+     *                       -grad(phi_ext) being the external field of LeapFrogStep
+     *   Total_energy      = Potential + Kinetic + External (the conserved energy)
+     *   Momentum          = |sum_p m_p v_p| (not conserved in the trap)
+     * These are the Penning-trap diagnostics of the NEOPIC evaluation code
+     * (operator_learning, scripts/pic_eval/pic_plotter.py).
+     */
     void dumpData() {
-        auto Pview                   = this->pcontainer_m->P.getView();
-        double kinEnergy             = 0.0;
-        double potEnergy             = 0.0;
-        this->fcontainer_m->getRho() = dot(this->fcontainer_m->getE(), this->fcontainer_m->getE());
-        potEnergy                    = 0.5 * this->hr_m[0] * this->hr_m[1] * this->hr_m[2]
-                    * this->fcontainer_m->getRho().sum();
-
-        Kokkos::parallel_reduce(
-            "Particle Kinetic Energy", this->pcontainer_m->getLocalNum(),
-            KOKKOS_LAMBDA(const int i, double& valL) {
-                double myVal = dot(Pview(i), Pview(i)).apply();
-                valL += myVal;
-            },
-            Kokkos::Sum<double>(kinEnergy));
-
-        kinEnergy *= 0.5;
-        double gkinEnergy = 0.0;
-
-        ippl::Comm->reduce(kinEnergy, gkinEnergy, 1, std::plus<double>());
-
         const int nghostE = this->fcontainer_m->getE().getNghost();
         auto Eview        = this->fcontainer_m->getE().getView();
         Vector_t<T, Dim> normE;
@@ -439,32 +448,80 @@ public:
             ippl::Comm->barrier();
         }
 
+        auto Rview                   = this->pcontainer_m->R.getView();
+        auto Pview                   = this->pcontainer_m->P.getView();
+        auto qView                   = this->pcontainer_m->q.getView();
+        const double lz              = this->length_m[2];
+        const double cPhi            = 30.0 * lz / (4.0 * lz * lz);  // V0 = 30 Lz
+        Vector_t<double, Dim> center = this->origin_m + 0.5 * this->length_m;
+        double kinEnergy = 0.0, extEnergy = 0.0, momX = 0.0, momY = 0.0, momZ = 0.0;
+        Kokkos::parallel_reduce(
+            "PenningTrap particle diagnostics", this->pcontainer_m->getLocalNum(),
+            KOKKOS_LAMBDA(const int i, double& kinL, double& extL, double& mxL, double& myL,
+                          double& mzL) {
+                const double mass = -qView(i);
+                const double dxp  = Rview(i)[0] - center[0];
+                const double dyp  = Rview(i)[1] - center[1];
+                const double dzp  = Rview(i)[2] - center[2];
+                kinL += 0.5 * mass * dot(Pview(i), Pview(i)).apply();
+                extL += qView(i) * cPhi * (dxp * dxp + dyp * dyp - 2.0 * dzp * dzp);
+                mxL += mass * Pview(i)[0];
+                myL += mass * Pview(i)[1];
+                mzL += mass * Pview(i)[2];
+            },
+            Kokkos::Sum<double>(kinEnergy), Kokkos::Sum<double>(extEnergy),
+            Kokkos::Sum<double>(momX), Kokkos::Sum<double>(momY), Kokkos::Sum<double>(momZ));
+        double localPart[5] = {kinEnergy, extEnergy, momX, momY, momZ};
+        double globalPart[5];
+        MPI_Reduce(localPart, globalPart, 5, MPI_DOUBLE, MPI_SUM, 0,
+                   ippl::Comm->getCommunicator());
+
         if (ippl::Comm->rank() == 0) {
+            const double cellVolume = this->hr_m[0] * this->hr_m[1] * this->hr_m[2];
+            Vector_t<double, Dim> fieldEnergy;
+            double potEnergy = 0.0;
+            for (unsigned d = 0; d < Dim; d++) {
+                fieldEnergy[d] = cellVolume * normE[d] * normE[d];
+                potEnergy += 0.5 * fieldEnergy[d];
+            }
+            const double kin      = globalPart[0];
+            const double ext      = globalPart[1];
+            const double momentum = std::sqrt(globalPart[2] * globalPart[2]
+                                              + globalPart[3] * globalPart[3]
+                                              + globalPart[4] * globalPart[4]);
+
             std::filesystem::create_directory("data");
             std::stringstream fname;
-            fname << "data/ParticleField_";
+            fname << "data/FieldPenning_";
             fname << ippl::Comm->size();
             fname << "_manager";
             fname << ".csv";
 
             Inform csvout(NULL, fname.str().c_str(), Inform::APPEND);
-            csvout.precision(10);
+            csvout.precision(16);
             csvout.setf(std::ios::scientific, std::ios::floatfield);
 
             if (std::fabs(this->time_m) < 1e-14) {
-                csvout << "time, Potential_energy, Kinetic_energy, Total_energy, Rho_norm2";
+                csvout << "time Potential_energy Kinetic_energy External_energy Total_energy "
+                          "Rho_norm2";
                 for (unsigned d = 0; d < Dim; d++) {
-                    csvout << ", E" << static_cast<char>((Dim <= 3 ? 'x' : '1') + d) << "_norm2";
+                    csvout << " E" << static_cast<char>('x' + d) << "_norm2";
                 }
-                csvout << endl;
+                for (unsigned d = 0; d < Dim; d++) {
+                    csvout << " E" << static_cast<char>('x' + d) << "_field_energy";
+                }
+                csvout << " Momentum" << endl;
             }
 
-            csvout << this->time_m << " " << potEnergy << " " << gkinEnergy << " "
-                   << potEnergy + gkinEnergy << " " << this->rhoNorm_m << " ";
+            csvout << this->time_m << " " << potEnergy << " " << kin << " " << ext << " "
+                   << potEnergy + kin + ext << " " << this->rhoNorm_m;
             for (unsigned d = 0; d < Dim; d++) {
-                csvout << normE[d] << " ";
+                csvout << " " << normE[d];
             }
-            csvout << endl;
+            for (unsigned d = 0; d < Dim; d++) {
+                csvout << " " << fieldEnergy[d];
+            }
+            csvout << " " << momentum << endl;
             csvout.flush();
         }
         ippl::Comm->barrier();
