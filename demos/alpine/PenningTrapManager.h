@@ -455,7 +455,8 @@ public:
             csvout.setf(std::ios::scientific, std::ios::floatfield);
 
             if (std::fabs(this->time_m) < 1e-14) {
-                csvout << "time, Potential_energy, Kinetic_energy, Total_energy, Rho_norm2";
+                csvout << "time Potential_energy Kinetic_energy External_energy Total_energy "
+                          "Rho_norm2";
                 for (unsigned d = 0; d < Dim; d++) {
                     csvout << " E" << static_cast<char>('x' + d) << "_norm2";
                 }

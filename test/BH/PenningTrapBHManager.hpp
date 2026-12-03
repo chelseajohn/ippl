@@ -293,7 +293,7 @@ private:
         std::ofstream header(csvPath_m, std::ios::out);
         // Same column names/format as Alpine's ParticleField CSV where they exist
         // (comma-separated header, space-separated rows).
-        header << "time, Potential_energy, Kinetic_energy, Total_energy, Ex_field_energy\n";
+        header << "time Potential_energy Kinetic_energy Total_energy Ex_field_energy\n";
     }
 
     Tc volume_m() const { return L_m * L_m * L_m; }
