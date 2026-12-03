@@ -1,15 +1,20 @@
 // test/BH/PenningTrapBHManager.hpp
 //
 // Penning trap — Barnes-Hut backend.
-// Mirrors alpine/PenningTrapManager.h but routes the field solve through
-// ippl::nbody::NBodySolver instead of FFT-PIC.
+// Same problem as alpine/PenningTrapManager.h (FFT solver) and
+// electrostaticPIF/PenningTrapPIF.cpp, i.e. the 3D Penning trap of the NEOPIC
+// evaluation (operator_learning, scripts/pic_eval), with the field solve
+// routed through ippl::nbody::NBodySolver instead of FFT-PIC.
 //
 // Physics (q/m = -1, as in Alpine):
 //   dv/dt = -(E_self + E_ext + v x B),  B = B0 * z-hat
-//   E_self : BH solve (open boundaries)
+//   E_self : BH solve, periodic box [0, L]^3 with Ewald summation (implicit
+//            uniform neutralizing background, as the periodic PIC/PIF solvers)
 //   E_ext  : Penning quadrupole, same form as Alpine LeapFrogStep:
-//            (-kxy x, -kxy y, +kz z) about the trap centre,
-//            kxy = V0 / (2 Lz^2), kz = V0 / Lz^2, V0 = 30 Lz, Lz = box length
+//            (-kxy x, -kxy y, +kz z) about the trap centre (L/2, L/2, L/2),
+//            kxy = V0 / (2 L^2), kz = V0 / L^2, V0 = 30 L
+//   IC     : Gaussian bunch sigma = (3, 1, 4) truncated to the box, centred in it;
+//            velocities N(0, 1); total charge Q = -1562.5; L = 25, B0 = 5, dt = 0.05
 //
 // Step ordering: borisHalf - drift - BH solve - borisHalf
 //   borisHalf advances v by dt/2 (E-kick dt/4, B-rotation over dt/2,
@@ -25,6 +30,8 @@
 #include <sstream>
 #include <string>
 
+#include <mpi.h>
+
 #include "NBody/NBodyManager.hpp"
 #include "NBody/NBodyParticleContainer.hpp"
 
@@ -36,17 +43,25 @@
 
 namespace ippl::nbody {
 
-// Energies for the CSV (defined in PenningTrapBHManager.cu/.cpp), global (MPI-reduced):
-//   potential : electrostatic self-energy U = 0.5 ∫|E|² dV (open space), via the
-//               Coulomb virial  U = Σ_i q_i (r_i - r_q)·E_i,  r_q = charge centroid
-//   kinetic   : 0.5 Σ_i |v_i|²   (unit mass per particle, as in Alpine)
+// Particle diagnostics for the CSV (defined in PenningTrapBHManager.cu/.cpp),
+// global (MPI-reduced), with the definitions of the NEOPIC evaluation code
+// (operator_learning, scripts/pic_eval/pic_plotter.py) and of the Alpine/PIF apps:
+//   kinetic  : 0.5 Σ_i m_i |v_i|²,  m_i = q_i / (q/m) = -q_i
+//   external : Σ_i q_i phi_ext(x_i),  phi_ext = kxy/2 [(x-c)² + (y-c)²] - kz/2 (z-c)²,
+//              so that -grad(phi_ext) is the external field of applyBorisKick
+//   momentum : |Σ_i m_i v_i|  (not conserved in the trap)
+// The electrostatic self-energy comes from the solver (Ewald energy, egrav).
 struct PenningEnergy {
-    double potential;
     double kinetic;
+    double external;
+    double momentum;
 };
 
 template <class P>
-PenningEnergy reducePenningEnergy(NBodyParticleContainer<P, 3>& pc);
+PenningEnergy reducePenningEnergy(NBodyParticleContainer<P, 3>& pc,
+                                  typename P::Tc center,
+                                  typename P::Tc kxy,
+                                  typename P::Tc kz);
 
 // Forward declaration of reduceExSumSq (defined in LandauDampingBHManager.cu/.cpp)
 template <class P>
@@ -65,8 +80,9 @@ void applyBorisKick(NBodyParticleContainer<P, 3>& pc,
                     typename P::Tc kz);
 
 // Device-parallel Penning trap IC sampler.
-// Anisotropic Gaussian in position (sigma_x, sigma_y, sigma_z),
-// zero initial velocity (trap holds particles from rest).
+// Anisotropic Gaussian in position (sigma_x, sigma_y, sigma_z) about (cx, cy, cz),
+// truncated to [0, boxLength) per axis by rejection (as the truncated Gaussian of
+// the NEOPIC code and IPPL's inverse transform sampling); velocities N(0, sigmaV).
 template <class P>
 inline void samplePenningIC(NBodyParticleContainer<P, 3>& pc,
                              unsigned localN,
@@ -77,6 +93,8 @@ inline void samplePenningIC(NBodyParticleContainer<P, 3>& pc,
                              typename P::Tc cx,
                              typename P::Tc cy,
                              typename P::Tc cz,
+                             typename P::Tc boxLength,
+                             typename P::Tc sigmaV,
                              typename P::Th smoothingH,
                              typename P::Tm qPerParticle,
                              unsigned long seed) {
@@ -100,6 +118,8 @@ inline void samplePenningIC(NBodyParticleContainer<P, 3>& pc,
     const Tc lCx           = cx;
     const Tc lCy           = cy;
     const Tc lCz           = cz;
+    const Tc lBox          = boxLength;
+    const Tc lSigmaV       = sigmaV;
     const Th lSmoothingH   = smoothingH;
     const Tm lQPerParticle = qPerParticle;
 
@@ -107,12 +127,16 @@ inline void samplePenningIC(NBodyParticleContainer<P, 3>& pc,
         "samplePenningIC", static_cast<long>(localN),
         KOKKOS_LAMBDA(const long t) {
             uint64_t s = base + static_cast<uint64_t>(t);
-            Rx[t] = lCx + lSigmaX * bhNormal<Tc>(s);
-            Ry[t] = lCy + lSigmaY * bhNormal<Tc>(s);
-            Rz[t] = lCz + lSigmaZ * bhNormal<Tc>(s);
-            px[t] = Tc(0);
-            py[t] = Tc(0);
-            pz[t] = Tc(0);
+            Tc x, y, z;
+            do { x = lCx + lSigmaX * bhNormal<Tc>(s); } while (x < Tc(0) || x >= lBox);
+            do { y = lCy + lSigmaY * bhNormal<Tc>(s); } while (y < Tc(0) || y >= lBox);
+            do { z = lCz + lSigmaZ * bhNormal<Tc>(s); } while (z < Tc(0) || z >= lBox);
+            Rx[t] = x;
+            Ry[t] = y;
+            Rz[t] = z;
+            px[t] = lSigmaV * bhNormal<Tc>(s);
+            py[t] = lSigmaV * bhNormal<Tc>(s);
+            pz[t] = lSigmaV * bhNormal<Tc>(s);
             q[t]  = lQPerParticle;
             h[t]  = lSmoothingH;
         });
@@ -140,16 +164,20 @@ public:
         int           numShells  = 1;
         Th            smoothH    = Th(0.1);   // softening ~ mean interparticle spacing
         bool          leafBasedH = true;
-        // Penning trap physical parameters (normalised units, matching Alpine)
-        Tc            B0         = Tc(5.0);   // axial magnetic field
-        Tc            rmax       = Tc(20.0);  // trap box half-size
+        // Penning trap physical parameters (normalised units), NEOPIC Penning case
+        Tc            B0         = Tc(5.0);      // axial magnetic field
+        Tc            boxLength  = Tc(25.0);     // periodic box [0, L]^3
+        Tc            totalQ     = Tc(-1562.5);  // total charge of the bunch
+        Tc            sigmaX     = Tc(3.0);      // bunch widths
+        Tc            sigmaY     = Tc(1.0);
+        Tc            sigmaZ     = Tc(4.0);
+        Tc            sigmaV     = Tc(1.0);      // thermal velocity
     };
 
     explicit PenningTrapBHManager(Config cfg)
-        : Base(cfg.N, cfg.Nt,
-               /*dt=*/Tc(0.05)) // * (cfg.rmax / Tc(2048)))  // dt = 0.5 * dx_finest
+        : Base(cfg.N, cfg.Nt, /*dt=*/Tc(0.05))
         , cfg_m(cfg)
-        , L_m(cfg.rmax) {}
+        , L_m(cfg.boxLength) {}
 
 protected:
 
@@ -176,32 +204,26 @@ protected:
         const unsigned bucketSize = std::max<unsigned>(
             bucketSizeFocus,
             static_cast<unsigned>(cfg_m.N / (100ul * this->numRanks())));
-        // Penning trap: open boundaries (particles are confined by the trap
-        // fields, not by periodic wrapping)
+        // Periodic box, as the PIC/PIF references (Ewald needs a cubic box)
         auto pc = std::make_unique<Container>(
             this->rank(), this->numRanks(),
             bucketSize, bucketSizeFocus, cfg_m.theta,
-            std::array<Tc, 6>{-L_m, L_m, -L_m, L_m, -L_m, L_m},
+            std::array<Tc, 6>{Tc(0), L_m, Tc(0), L_m, Tc(0), L_m},
             std::array<BoundaryType, 3>{
-                BoundaryType::open, BoundaryType::open, BoundaryType::open});
+                BoundaryType::periodic, BoundaryType::periodic, BoundaryType::periodic});
         this->setContainer(std::move(pc));
     }
 
     void initializeParticles() override {
-        // Anisotropic Gaussian IC matching Alpine PenningTrapManager:
-        //   sigma = (0.15, 0.05, 0.20) * domain_length
-        const Tc length = Tc(2) * L_m;
-        const Tc sx = Tc(0.15) * length;
-        const Tc sy = Tc(0.05) * length;
-        const Tc sz = Tc(0.20) * length;
-        const Tc cx = Tc(0), cy = Tc(0), cz = Tc(0);  // centred at origin
-        const Tm qPerParticle = static_cast<Tm>(
-            -volume_m() / static_cast<Tc>(this->N()));
+        // Truncated Gaussian bunch centred in the box, as Alpine/PIF and NEOPIC
+        const Tc c            = center_m();
+        const Tm qPerParticle = static_cast<Tm>(cfg_m.totalQ / static_cast<Tc>(this->N()));
 
         samplePenningIC<P>(this->pc(),
                            static_cast<unsigned>(this->localN()),
                            this->firstGlobal(),
-                           sx, sy, sz, cx, cy, cz,
+                           cfg_m.sigmaX, cfg_m.sigmaY, cfg_m.sigmaZ, c, c, c,
+                           L_m, cfg_m.sigmaV,
                            cfg_m.smoothH, qPerParticle,
                            cfg_m.seed);
         this->pc().setUniformH(cfg_m.smoothH);
@@ -210,9 +232,10 @@ protected:
 
     void initializeSolverParams(SolverParams& p) override {
         // Electrostatic Coulomb (q/m = -1, plasma units)
-        p.G         = -Tc(1) / (Tc(4) * Tc(M_PI));
-        p.theta     = cfg_m.theta;
-        p.numShells = cfg_m.numShells;
+        p.G                              = -Tc(1) / (Tc(4) * Tc(M_PI));
+        p.theta                          = cfg_m.theta;
+        p.numShells                      = cfg_m.numShells;
+        p.ewaldSettings.numReplicaShells = cfg_m.numShells;
     }
 
     void post_initial_solve() override {
@@ -232,22 +255,33 @@ protected:
 
     void dumpImpl() override {
         // Collective reductions: every rank must call them before the rank-0 guard.
-        const PenningEnergy e = reducePenningEnergy<P>(this->pc());
+        const PenningEnergy e = reducePenningEnergy<P>(this->pc(), center_m(), kxy_m(), kz_m());
 
-        // Particle-sampled MC estimator of ∫ Ex² dV (same as LandauDampingBH).
-        // Only meaningful for near-uniform densities; kept for continuity.
+        // Electrostatic self-energy of the last solve: 0.5 Σ_i q_i phi(x_i) with the
+        // periodic (Ewald) potential, i.e. 0.5 ∫|E|² dV of the neutralized periodic
+        // system, the quantity the PIC/PIF codes integrate on their grid. egrav holds
+        // the owned particles' share on each rank.
+        double localU  = static_cast<double>(this->pc().egrav);
+        double globalU = 0.0;
+        MPI_Allreduce(&localU, &globalU, 1, MPI_DOUBLE, MPI_SUM, this->pc().comm());
+
+        // Particle-sampled MC estimator V/N Σ Ex² of ∫ Ex² dV (same as LandauDampingBH).
+        // Biased for a compact bunch (no samples where the bunch has no particles);
+        // kept for continuity with the other BH apps.
         const Tc sumSq       = reduceExSumSq<P>(this->pc());
         const Tc fieldEnergy = (volume_m() / static_cast<Tc>(this->N())) * sumSq;
 
         if (this->rank() != 0) { return; }
         std::ofstream row(csvPath_m, std::ios::app);
-        row.precision(10);
+        row.precision(16);
         row.setf(std::ios::scientific, std::ios::floatfield);
-        row << this->time()            << " "
-            << e.potential             << " "
-            << e.kinetic               << " "
-            << e.potential + e.kinetic << " "
-            << fieldEnergy             << "\n";
+        row << this->time()                          << " "
+            << globalU                               << " "
+            << e.kinetic                             << " "
+            << e.external                            << " "
+            << globalU + e.kinetic + e.external      << " "
+            << fieldEnergy                           << " "
+            << e.momentum                            << "\n";
     }
 
 private:
@@ -255,17 +289,19 @@ private:
         static IpplTimings::TimerRef t = IpplTimings::getTimer("borisKick");
         ScopedIpplTimer scope(t);
         // Half step: h = dt/2. q/m = -1 for electrons in plasma units.
-        // External trap field with Alpine's form, scaled to this box.
-        const Tc length = Tc(2) * L_m;
-        const Tc V0     = Tc(30) * length;
         applyBorisKick<P>(this->pc(),
                           Tc(0.5) * static_cast<Tc>(this->dt()),
                           cfg_m.B0,
                           /*qm=*/Tc(-1),
-                          /*center=*/Tc(0),
-                          /*kxy=*/V0 / (Tc(2) * length * length),
-                          /*kz=*/V0 / (length * length));
+                          center_m(),
+                          kxy_m(),
+                          kz_m());
     }
+
+    // External quadrupole (Alpine's form): V0 = 30 L, about the box centre
+    Tc center_m() const { return Tc(0.5) * L_m; }
+    Tc kxy_m() const { return Tc(30) * L_m / (Tc(2) * L_m * L_m); }
+    Tc kz_m() const { return Tc(30) * L_m / (L_m * L_m); }
 
     void openCsvHeader() {
         std::ostringstream oss;
@@ -273,15 +309,16 @@ private:
         csvPath_m = oss.str();
         if (this->rank() != 0) { return; }
         std::ofstream header(csvPath_m, std::ios::out);
-        // Same column names/format as Alpine's ParticleField CSV where they exist
-        // (comma-separated header, space-separated rows).
-        header << "time Potential_energy Kinetic_energy Total_energy Ex_field_energy\n";
+        // Same column names as the Alpine/PIF FieldPenning CSVs where they exist
+        // (space separated). Total_energy = Potential + Kinetic + External (conserved).
+        header << "time Potential_energy Kinetic_energy External_energy Total_energy "
+                  "Ex_field_energy Momentum\n";
     }
 
-    Tc volume_m() const { return Tc(8) * L_m * L_m * L_m; }
+    Tc volume_m() const { return L_m * L_m * L_m; }
 
     Config      cfg_m;
-    const Tc    L_m;
+    const Tc    L_m;  // periodic box length
     std::string csvPath_m;
 };
 
