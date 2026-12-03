@@ -1,6 +1,9 @@
 // test/BH/PenningTrapBH.cpp
 //
 // Penning trap — Barnes-Hut backend.
+// The NEOPIC 3D Penning case, as alpine/PenningTrap (FFT) and PenningTrapPIF:
+// periodic box [0, 25]^3 (Ewald), bunch sigma = (3, 1, 4) centred in the box,
+// v ~ N(0, 1), Q = -1562.5, B0 = 5, dt = 0.05. Output: data/FieldPenningBH_<N>.csv
 //
 // Usage:
 //   PenningTrapBH <N> <Nt> <theta> [seed] [smoothH] [B0]
