@@ -8,10 +8,13 @@
 //
 // Physics (q/m = -1, as in Alpine):
 //   dv/dt = -(E_self + E_ext + v x B),  B = B0 * z-hat
-//   E_self : BH solve (open boundaries)
+//   E_self : BH solve, periodic box [0, L]^3 with Ewald summation (implicit
+//            uniform neutralizing background, as the periodic PIC/PIF solvers)
 //   E_ext  : Penning quadrupole, same form as Alpine LeapFrogStep:
-//            (-kxy x, -kxy y, +kz z) about the trap centre,
-//            kxy = V0 / (2 Lz^2), kz = V0 / Lz^2, V0 = 30 Lz, Lz = box length
+//            (-kxy x, -kxy y, +kz z) about the trap centre (L/2, L/2, L/2),
+//            kxy = V0 / (2 L^2), kz = V0 / L^2, V0 = 30 L
+//   IC     : Gaussian bunch sigma = (3, 1, 4) truncated to the box, centred in it;
+//            velocities N(0, 1); total charge Q = -1562.5; L = 25, B0 = 5, dt = 0.05
 //
 // Step ordering: borisHalf - drift - BH solve - borisHalf
 //   borisHalf advances v by dt/2 (E-kick dt/4, B-rotation over dt/2,
@@ -40,17 +43,25 @@
 
 namespace ippl::nbody {
 
-// Energies for the CSV (defined in PenningTrapBHManager.cu/.cpp), global (MPI-reduced):
-//   potential : electrostatic self-energy U = 0.5 ∫|E|² dV (open space), via the
-//               Coulomb virial  U = Σ_i q_i (r_i - r_q)·E_i,  r_q = charge centroid
-//   kinetic   : 0.5 Σ_i |v_i|²   (unit mass per particle, as in Alpine)
+// Particle diagnostics for the CSV (defined in PenningTrapBHManager.cu/.cpp),
+// global (MPI-reduced), with the definitions of the NEOPIC evaluation code
+// (operator_learning, scripts/pic_eval/pic_plotter.py) and of the Alpine/PIF apps:
+//   kinetic  : 0.5 Σ_i m_i |v_i|²,  m_i = q_i / (q/m) = -q_i
+//   external : Σ_i q_i phi_ext(x_i),  phi_ext = kxy/2 [(x-c)² + (y-c)²] - kz/2 (z-c)²,
+//              so that -grad(phi_ext) is the external field of applyBorisKick
+//   momentum : |Σ_i m_i v_i|  (not conserved in the trap)
+// The electrostatic self-energy comes from the solver (Ewald energy, egrav).
 struct PenningEnergy {
-    double potential;
     double kinetic;
+    double external;
+    double momentum;
 };
 
 template <class P>
-PenningEnergy reducePenningEnergy(NBodyParticleContainer<P, 3>& pc);
+PenningEnergy reducePenningEnergy(NBodyParticleContainer<P, 3>& pc,
+                                  typename P::Tc center,
+                                  typename P::Tc kxy,
+                                  typename P::Tc kz);
 
 // Forward declaration of reduceExSumSq (defined in LandauDampingBHManager.cu/.cpp)
 template <class P>
@@ -164,8 +175,7 @@ public:
     };
 
     explicit PenningTrapBHManager(Config cfg)
-        : Base(cfg.N, cfg.Nt,
-               /*dt=*/Tc(0.05)) // * (cfg.rmax / Tc(2048)))  // dt = 0.5 * dx_finest
+        : Base(cfg.N, cfg.Nt, /*dt=*/Tc(0.05))
         , cfg_m(cfg)
         , L_m(cfg.boxLength) {}
 
@@ -245,22 +255,33 @@ protected:
 
     void dumpImpl() override {
         // Collective reductions: every rank must call them before the rank-0 guard.
-        const PenningEnergy e = reducePenningEnergy<P>(this->pc());
+        const PenningEnergy e = reducePenningEnergy<P>(this->pc(), center_m(), kxy_m(), kz_m());
 
-        // Particle-sampled MC estimator of ∫ Ex² dV (same as LandauDampingBH).
-        // Only meaningful for near-uniform densities; kept for continuity.
+        // Electrostatic self-energy of the last solve: 0.5 Σ_i q_i phi(x_i) with the
+        // periodic (Ewald) potential, i.e. 0.5 ∫|E|² dV of the neutralized periodic
+        // system, the quantity the PIC/PIF codes integrate on their grid. egrav holds
+        // the owned particles' share on each rank.
+        double localU  = static_cast<double>(this->pc().egrav);
+        double globalU = 0.0;
+        MPI_Allreduce(&localU, &globalU, 1, MPI_DOUBLE, MPI_SUM, this->pc().comm());
+
+        // Particle-sampled MC estimator V/N Σ Ex² of ∫ Ex² dV (same as LandauDampingBH).
+        // Biased for a compact bunch (no samples where the bunch has no particles);
+        // kept for continuity with the other BH apps.
         const Tc sumSq       = reduceExSumSq<P>(this->pc());
         const Tc fieldEnergy = (volume_m() / static_cast<Tc>(this->N())) * sumSq;
 
         if (this->rank() != 0) { return; }
         std::ofstream row(csvPath_m, std::ios::app);
-        row.precision(10);
+        row.precision(16);
         row.setf(std::ios::scientific, std::ios::floatfield);
-        row << this->time()            << " "
-            << e.potential             << " "
-            << e.kinetic               << " "
-            << e.potential + e.kinetic << " "
-            << fieldEnergy             << "\n";
+        row << this->time()                          << " "
+            << globalU                               << " "
+            << e.kinetic                             << " "
+            << e.external                            << " "
+            << globalU + e.kinetic + e.external      << " "
+            << fieldEnergy                           << " "
+            << e.momentum                            << "\n";
     }
 
 private:
@@ -268,16 +289,13 @@ private:
         static IpplTimings::TimerRef t = IpplTimings::getTimer("borisKick");
         ScopedIpplTimer scope(t);
         // Half step: h = dt/2. q/m = -1 for electrons in plasma units.
-        // External trap field with Alpine's form, scaled to this box.
-        const Tc length = Tc(2) * L_m;
-        const Tc V0     = Tc(30) * length;
         applyBorisKick<P>(this->pc(),
                           Tc(0.5) * static_cast<Tc>(this->dt()),
                           cfg_m.B0,
                           /*qm=*/Tc(-1),
-                          /*center=*/Tc(0),
-                          /*kxy=*/V0 / (Tc(2) * length * length),
-                          /*kz=*/V0 / (length * length));
+                          center_m(),
+                          kxy_m(),
+                          kz_m());
     }
 
     // External quadrupole (Alpine's form): V0 = 30 L, about the box centre
@@ -291,9 +309,10 @@ private:
         csvPath_m = oss.str();
         if (this->rank() != 0) { return; }
         std::ofstream header(csvPath_m, std::ios::out);
-        // Same column names/format as Alpine's ParticleField CSV where they exist
-        // (comma-separated header, space-separated rows).
-        header << "time Potential_energy Kinetic_energy Total_energy Ex_field_energy\n";
+        // Same column names as the Alpine/PIF FieldPenning CSVs where they exist
+        // (space separated). Total_energy = Potential + Kinetic + External (conserved).
+        header << "time Potential_energy Kinetic_energy External_energy Total_energy "
+                  "Ex_field_energy Momentum\n";
     }
 
     Tc volume_m() const { return L_m * L_m * L_m; }
