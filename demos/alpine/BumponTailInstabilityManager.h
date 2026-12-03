@@ -508,7 +508,7 @@ public:
             csvout.setf(std::ios::scientific, std::ios::floatfield);
 
             if (std::fabs(this->time_m) < 1e-14) {
-                csvout << "time, Ez_field_energy, Ez_max_norm" << endl;
+                csvout << "time Ez_field_energy Ez_max_norm" << endl;
             }
 
             csvout << this->time_m << " " << fieldEnergy << " " << EzAmp << endl;

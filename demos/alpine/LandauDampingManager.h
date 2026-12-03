@@ -383,7 +383,7 @@ public:
             csvout.precision(16);
             csvout.setf(std::ios::scientific, std::ios::floatfield);
             if (std::fabs(this->time_m) < 1e-14) {
-                csvout << "time, Ex_field_energy, Ex_max_norm" << endl;
+                csvout << "time Ex_field_energy Ex_max_norm" << endl;
             }
             csvout << this->time_m << " " << fieldEnergy << " " << ExAmp << endl;
         }
@@ -433,7 +433,7 @@ public:
             csvout.precision(16);
             csvout.setf(std::ios::scientific, std::ios::floatfield);
             if (std::fabs(this->time_m) < 1e-14) {
-                csvout << "time, Ex_field_energy" << endl;
+                csvout << "time Ex_field_energy" << endl;
             }
             csvout << this->time_m << " " << fieldEnergy << endl;
         }

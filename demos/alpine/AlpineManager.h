@@ -98,7 +98,7 @@ protected:
     bool isFirstRepartition_m;
     ippl::NDIndex<Dim> domain_m;
     std::array<bool, Dim> decomp_m;
-    double rhoNorm_m;
+    double rhoNorm_m = 0.0;
 
     // ------------------------------------------------------------------
     // openPMD: particle-only output (position x,y,z  +  E x,y,z)
@@ -355,6 +355,10 @@ public:
             double cellVolume = std::reduce(hr.begin(), hr.end(), 1., std::multiplies<double>());
             (*rho)            = (*rho) / cellVolume;
         }
+
+        // L2 norm of the charge density on the grid (before background subtraction),
+        // reported as Rho_norm2 in the ParticleField CSV.
+        rhoNorm_m = norm(*rho);
 
         // rho = rho_e - rho_i (only if periodic BCs)
         if (this->fsolver_m->getStype() != "OPEN") {
