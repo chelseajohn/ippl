@@ -416,7 +416,7 @@ int main(int argc, char* argv[]) {
         msg << TestName << " End." << endl;
         IpplTimings::stopTimer(mainTimer);
         IpplTimings::print();
-        IpplTimings::print(std::string("timing.dat"));
+        IpplTimings::print(std::string(TestName) + "_timing.dat");
         P->closeOpenPMD();
 
         std::string res_file  = useUpsampledInputs ? "BumponTailInstabilityPIF" : "BumponTailInstabilityPIFPruned";
